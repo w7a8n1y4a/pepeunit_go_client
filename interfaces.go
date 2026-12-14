@@ -1,100 +1,40 @@
 package pepeunit
 
-import "context"
+import (
+	"context"
+	"crypto/tls"
+)
 
-// MQTTMessage represents an MQTT message
 type MQTTMessage struct {
 	Topic   string
+	Name    string
 	Payload []byte
+	QoS     byte
 }
 
-// MQTTInputHandler is a function type for handling incoming MQTT messages
 type MQTTInputHandler func(msg MQTTMessage)
 
-// MQTTClient interface for MQTT operations
+// MQTTClient supplies the transport used by the Unit client.
 type MQTTClient interface {
-	// Connect connects to the MQTT broker
-	Connect(ctx context.Context) error
-
-	// Disconnect disconnects from the MQTT broker
+	Connect(ctx context.Context, settings *Settings, subscriptions map[string]byte) error
 	Disconnect(ctx context.Context) error
-
-	// SubscribeTopics subscribes to a list of MQTT topics
-	SubscribeTopics(topics []string) error
-	// UnsubscribeTopics unsubscribes from a list of MQTT topics
-	UnsubscribeTopics(topics []string) error
-
-	// Publish publishes a message to a specific topic
-	Publish(topic, message string) error
-
-	// SetInputHandler sets the handler for incoming messages
-	SetInputHandler(handler MQTTInputHandler)
+	SetSubscriptions(ctx context.Context, subscriptions map[string]byte) error
+	PublishMessage(ctx context.Context, topic string, payload []byte, qos byte) error
+	SetInputHandler(MQTTInputHandler)
 }
 
-// RESTClient interface for REST API operations
+// MQTTOptions configures the built-in transport. TLS is independent of REST.
+type MQTTOptions struct {
+	TLSConfig *tls.Config
+	// DisableTLS disables automatic TLS selection on port 8883.
+	DisableTLS bool
+}
+
+// RESTClient supplies the instance API and asset transport.
 type RESTClient interface {
-	// DownloadUpdate downloads firmware update archive
-	DownloadUpdate(ctx context.Context, filePath string) error
-
-	// DownloadEnv downloads environment configuration
-	DownloadEnv(ctx context.Context, filePath string) error
-
-	// DownloadSchema downloads topic schema configuration
-	DownloadSchema(ctx context.Context, filePath string) error
-
-	// DownloadFileFromURL downloads a file from an external URL
-	DownloadFileFromURL(ctx context.Context, url, filePath string) error
-
-	// SetStateStorage stores state data in PepeUnit storage
-	SetStateStorage(ctx context.Context, state string) error
-
-	// GetStateStorage retrieves state data from PepeUnit storage
-	GetStateStorage(ctx context.Context) (string, error)
-
-	// GetInputByOutput queries input unit nodes by output topic URL
-	GetInputByOutput(ctx context.Context, topic string, limit, offset int) (map[string]interface{}, error)
-
-	// GetUnitsByNodes queries units by unit node UUIDs
-	GetUnitsByNodes(ctx context.Context, unitNodeUUIDs []string, limit, offset int) (map[string]interface{}, error)
-}
-
-// AbstractMQTTClient is an abstract base for MQTT clients
-type AbstractMQTTClient struct {
-	Settings      *Settings
-	SchemaManager *SchemaManager
-	Logger        *Logger
-}
-
-// NewAbstractMQTTClient creates a new abstract MQTT client
-func NewAbstractMQTTClient(settings *Settings, schemaManager *SchemaManager, logger *Logger) *AbstractMQTTClient {
-	return &AbstractMQTTClient{
-		Settings:      settings,
-		SchemaManager: schemaManager,
-		Logger:        logger,
-	}
-}
-
-// AbstractRESTClient is an abstract base for REST clients
-type AbstractRESTClient struct {
-	Settings *Settings
-}
-
-// NewAbstractRESTClient creates a new abstract REST client
-func NewAbstractRESTClient(settings *Settings) *AbstractRESTClient {
-	return &AbstractRESTClient{
-		Settings: settings,
-	}
-}
-
-// GetAuthHeaders returns authentication headers for API requests
-func (c *AbstractRESTClient) GetAuthHeaders() map[string]string {
-	return map[string]string{
-		"accept":       "application/json",
-		"x-auth-token": c.Settings.PU_AUTH_TOKEN,
-	}
-}
-
-// GetBaseURL returns the base URL for PepeUnit API
-func (c *AbstractRESTClient) GetBaseURL() string {
-	return c.Settings.PU_HTTP_TYPE + "://" + c.Settings.PU_DOMAIN + c.Settings.PU_APP_PREFIX + c.Settings.PU_API_ACTUAL_PREFIX
+	GetEnvironment(ctx context.Context, settings *Settings) ([]byte, error)
+	GetIOTopics(ctx context.Context, settings *Settings) ([]byte, error)
+	DownloadUpdate(ctx context.Context, settings *Settings, assetURL, path string) error
+	SetStateStorage(ctx context.Context, settings *Settings, state string) error
+	GetStateStorage(ctx context.Context, settings *Settings) (string, error)
 }

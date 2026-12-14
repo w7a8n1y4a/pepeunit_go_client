@@ -3,296 +3,338 @@ package pepeunit
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-// PepeunitMQTTClient implements MQTTClient interface using paho.mqtt.golang
+const mqttDeadline = 10 * time.Second
+
+type mqttSession struct {
+	client mqtt.Client
+	life   context.Context
+	stop   context.CancelFunc
+	lost   chan struct{}
+	ready  atomic.Bool
+	subs   map[string]byte
+}
+
+// PepeunitMQTTClient implements QoS 0 and 1 with Paho.
 type PepeunitMQTTClient struct {
-	*AbstractMQTTClient
-	client          mqtt.Client
-	handler         MQTTInputHandler
-	connected       bool
-	subscriptionsMu sync.RWMutex
-	subscriptions   map[string]byte
-	connectMu       sync.Mutex
+	options   MQTTOptions
+	operation sync.Mutex
+	mu        sync.RWMutex
+	session   *mqttSession
+	handler   MQTTInputHandler
+	recover   func(context.Context) error
+	onError   func(error)
 }
 
-// NewPepeunitMQTTClient creates a new MQTT client
-func NewPepeunitMQTTClient(settings *Settings, schemaManager *SchemaManager, logger *Logger) *PepeunitMQTTClient {
-	return &PepeunitMQTTClient{
-		AbstractMQTTClient: NewAbstractMQTTClient(settings, schemaManager, logger),
-		connected:          false,
-		subscriptions:      make(map[string]byte),
+func NewPepeunitMQTTClient(options MQTTOptions) *PepeunitMQTTClient {
+	if options.TLSConfig != nil {
+		options.TLSConfig = options.TLSConfig.Clone()
 	}
+	return &PepeunitMQTTClient{options: options}
 }
 
-// Connect connects to the MQTT broker
-func (c *PepeunitMQTTClient) Connect(ctx context.Context) error {
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
-	return c.connectLocked()
-}
-
-func (c *PepeunitMQTTClient) connectLocked() error {
-	// Generate unique client ID like Python client
-	clientID := c.generateUniqueClientID()
-
-	opts := mqtt.NewClientOptions()
-	opts.AddBroker(fmt.Sprintf("tcp://%s:%d", c.Settings.PU_MQTT_HOST, c.Settings.PU_MQTT_PORT))
-	opts.SetClientID(clientID)
-	opts.SetUsername(c.Settings.PU_AUTH_TOKEN) // Use PU_AUTH_TOKEN as username like Python client
-	opts.SetPassword("")                       // Empty password like Python client
-	opts.SetCleanSession(true)
-	opts.SetAutoReconnect(true)
-	opts.SetConnectRetry(true)
-	opts.SetConnectTimeout(10 * time.Second)
-	opts.SetConnectRetryInterval(1 * time.Second)
-	opts.SetPingTimeout(time.Duration(c.Settings.PU_MQTT_PING_INTERVAL) * time.Second)
-	opts.SetKeepAlive(time.Duration(c.Settings.PU_MQTT_KEEPALIVE) * time.Second)
-	opts.SetWriteTimeout(10 * time.Second)
-
-	// Set connection lost handler
-	opts.SetConnectionLostHandler(func(client mqtt.Client, err error) {
-		c.connected = false
-		c.Logger.Error(fmt.Sprintf("MQTT connection lost: %v", err))
-	})
-
-	// Set on connect handler
-	opts.SetOnConnectHandler(func(client mqtt.Client) {
-		c.connected = true
-		c.Logger.Info("Connected to MQTT Broker")
-		go c.resubscribeAll()
-	})
-
-	// Set reconnect handler
-	opts.SetReconnectingHandler(func(client mqtt.Client, options *mqtt.ClientOptions) {
-		c.Logger.Info("MQTT reconnecting...")
-	})
-
-	c.client = mqtt.NewClient(opts)
-
-	token := c.client.Connect()
-	if !token.WaitTimeout(15 * time.Second) {
-		return fmt.Errorf("failed to connect to MQTT broker: timeout")
+func (c *PepeunitMQTTClient) Connect(ctx context.Context, settings *Settings, subscriptions map[string]byte) error {
+	if settings.PU_MQTT_HOST == "" {
+		return errors.New("PU_MQTT_HOST is required")
 	}
-	if token.Error() != nil {
-		return fmt.Errorf("failed to connect to MQTT broker: %v", token.Error())
+	if err := validateSubscriptions(subscriptions); err != nil {
+		return err
 	}
+	if _, err := settings.UnitUUID(); err != nil {
+		return err
+	}
+	c.operation.Lock()
+	defer c.operation.Unlock()
 
-	c.connected = true
-	c.Logger.Info("MQTT client connected successfully")
+	session, err := c.newSession(settings, subscriptions)
+	if err != nil {
+		return err
+	}
+	if err := c.open(ctx, session); err != nil {
+		session.stop()
+		return err
+	}
+	c.mu.Lock()
+	old := c.session
+	c.session = session
+	c.mu.Unlock()
+	c.closeSession(old)
+	go c.reconnect(session)
 	return nil
 }
 
-// Disconnect disconnects from the MQTT broker
-func (c *PepeunitMQTTClient) Disconnect(ctx context.Context) error {
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
+func (c *PepeunitMQTTClient) newSession(settings *Settings, subscriptions map[string]byte) (*mqttSession, error) {
+	life, stop := context.WithCancel(context.Background())
+	session := &mqttSession{life: life, stop: stop, lost: make(chan struct{}, 1), subs: cloneMap(subscriptions)}
+	var random [12]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		stop()
+		return nil, err
+	}
+	host := net.JoinHostPort(settings.PU_MQTT_HOST, strconv.Itoa(settings.PU_MQTT_PORT))
+	opts := mqtt.NewClientOptions().
+		SetClientID(fmt.Sprintf("%x", random)).
+		SetUsername(settings.PU_AUTH_TOKEN).
+		SetPassword("").
+		SetCleanSession(true).
+		SetAutoReconnect(false).
+		SetConnectRetry(false).
+		SetConnectTimeout(mqttDeadline).
+		SetWriteTimeout(mqttDeadline).
+		SetKeepAlive(time.Duration(settings.PU_MQTT_KEEPALIVE) * time.Second).
+		SetPingTimeout(time.Duration(settings.PU_MQTT_PING_INTERVAL) * time.Second).
+		SetProtocolVersion(4).
+		SetOrderMatters(false).
+		SetDefaultPublishHandler(func(_ mqtt.Client, msg mqtt.Message) {
+			c.deliver(session, msg)
+		}).
+		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+			session.ready.Store(false)
+			select {
+			case session.lost <- struct{}{}:
+			default:
+			}
+			if session.life.Err() == nil && c.onError != nil {
+				c.onError(fmt.Errorf("MQTT connection lost: %w", err))
+			}
+		})
+	if c.options.TLSConfig != nil || (!c.options.DisableTLS && settings.PU_MQTT_PORT == 8883) {
+		tlsConfig := c.options.TLSConfig
+		if tlsConfig == nil {
+			tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		opts.AddBroker("tls://" + host).SetTLSConfig(tlsConfig.Clone())
+	} else {
+		opts.AddBroker("tcp://" + host)
+	}
+	session.client = mqtt.NewClient(opts)
+	return session, nil
+}
 
-	if c.client != nil && c.client.IsConnected() {
-		c.client.Disconnect(250) // Wait 250ms for disconnect
-		c.connected = false
-		c.Logger.Info("Disconnected from MQTT Broker", true)
+func (c *PepeunitMQTTClient) open(ctx context.Context, session *mqttSession) error {
+	ctx, cancel := context.WithTimeout(ctx, mqttDeadline)
+	defer cancel()
+	token := session.client.Connect()
+	if err := waitMQTT(ctx, token); err != nil {
+		go func() {
+			// A dial can finish after the caller's context has expired.
+			<-token.Done()
+			if token.Error() == nil {
+				session.client.Disconnect(0)
+			}
+		}()
+		return fmt.Errorf("connect MQTT session: %w", err)
+	}
+	if err := subscribeMQTT(ctx, session.client, session.subs); err != nil {
+		session.client.Disconnect(0)
+		return err
+	}
+	if !session.client.IsConnectionOpen() {
+		return errors.New("MQTT connection closed before subscriptions were ready")
+	}
+	session.ready.Store(true)
+	return nil
+}
+
+func validateSubscriptions(subs map[string]byte) error {
+	for topic, qos := range subs {
+		if _, err := topicUUID(topic); err != nil || qos > 1 {
+			return fmt.Errorf("invalid subscription for %q", topic)
+		}
 	}
 	return nil
 }
 
-// SubscribeTopics subscribes to a list of MQTT topics
-func (c *PepeunitMQTTClient) SubscribeTopics(topics []string) error {
-	if len(topics) == 0 {
+func subscribeMQTT(ctx context.Context, client mqtt.Client, subs map[string]byte) error {
+	if len(subs) == 0 {
 		return nil
 	}
-
-	c.subscriptionsMu.Lock()
-	for _, topic := range topics {
-		c.subscriptions[topic] = 1
+	token := client.SubscribeMultiple(subs, nil)
+	if err := waitMQTT(ctx, token); err != nil {
+		return fmt.Errorf("subscribe to MQTT inputs: %w", err)
 	}
-	c.subscriptionsMu.Unlock()
-
-	if c.client == nil || !c.client.IsConnected() {
-		if err := c.forceReconnect(); err != nil {
-			return err
-		}
+	ack, valid := token.(*mqtt.SubscribeToken)
+	if !valid {
+		return errors.New("missing MQTT SUBACK")
 	}
-
-	for _, topic := range topics {
-		token := c.client.Subscribe(topic, 1, c.messageHandler)
-		if !token.WaitTimeout(5 * time.Second) {
-			_ = c.forceReconnect()
-			token = c.client.Subscribe(topic, 1, c.messageHandler)
-			if !token.WaitTimeout(5 * time.Second) {
-				return fmt.Errorf("failed to subscribe to topic %s: timeout", topic)
-			}
-		}
-		if token.Error() != nil {
-			c.Logger.Error(fmt.Sprintf("Failed to subscribe to topic %s: %v", topic, token.Error()))
-			_ = c.forceReconnect()
-			token2 := c.client.Subscribe(topic, 1, c.messageHandler)
-			if !token2.WaitTimeout(5 * time.Second) {
-				return fmt.Errorf("failed to subscribe to topic %s: timeout", topic)
-			}
-			if token2.Error() != nil {
-				return token2.Error()
-			}
-		}
-	}
-
-	c.Logger.Info(fmt.Sprintf("Success subscribed to %d topics", len(topics)))
-	return nil
-}
-
-// UnsubscribeTopics unsubscribes from a list of MQTT topics
-func (c *PepeunitMQTTClient) UnsubscribeTopics(topics []string) error {
-	if len(topics) == 0 {
-		return nil
-	}
-
-	c.subscriptionsMu.Lock()
-	for _, topic := range topics {
-		delete(c.subscriptions, topic)
-	}
-	c.subscriptionsMu.Unlock()
-
-	if c.client == nil || !c.client.IsConnected() {
-		if err := c.forceReconnect(); err != nil {
-			return err
-		}
-	}
-	token := c.client.Unsubscribe(topics...)
-	if !token.WaitTimeout(5 * time.Second) {
-		_ = c.forceReconnect()
-		token = c.client.Unsubscribe(topics...)
-		if !token.WaitTimeout(5 * time.Second) {
-			return fmt.Errorf("failed to unsubscribe from topics: timeout")
-		}
-	}
-	if token.Error() != nil {
-		c.Logger.Error(fmt.Sprintf("Failed to unsubscribe from topics: %v", token.Error()))
-		_ = c.forceReconnect()
-		token2 := c.client.Unsubscribe(topics...)
-		if !token2.WaitTimeout(5 * time.Second) {
-			return fmt.Errorf("failed to unsubscribe from topics: timeout")
-		}
-		if token2.Error() != nil {
-			return token2.Error()
+	result := ack.Result()
+	for topic, qos := range subs {
+		if granted, found := result[topic]; !found || granted != qos {
+			return fmt.Errorf("broker did not grant QoS %d for %s", qos, topic)
 		}
 	}
 	return nil
 }
 
-// Publish publishes a message to a specific topic
-func (c *PepeunitMQTTClient) Publish(topic, message string) error {
-	if c.client == nil || !c.client.IsConnected() {
-		if err := c.forceReconnect(); err != nil {
-			return err
-		}
+func waitMQTT(ctx context.Context, token mqtt.Token) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-token.Done():
+		return token.Error()
 	}
+}
 
-	token := c.client.Publish(topic, 1, false, message)
-	if !token.WaitTimeout(5 * time.Second) {
-		_ = c.forceReconnect()
-		token = c.client.Publish(topic, 1, false, message)
-		if !token.WaitTimeout(5 * time.Second) {
-			return fmt.Errorf("failed to publish to topic %s: timeout", topic)
+func (c *PepeunitMQTTClient) reconnect(session *mqttSession) {
+	for {
+		select {
+		case <-session.life.Done():
+			return
+		case <-session.lost:
 		}
+		if session.ready.Load() {
+			continue
+		}
+		c.reopen(session)
 	}
-	if token.Error() != nil {
-		c.Logger.Error(fmt.Sprintf("Failed to publish to topic %s: %v", topic, token.Error()))
-		_ = c.forceReconnect()
-		token2 := c.client.Publish(topic, 1, false, message)
-		if !token2.WaitTimeout(5 * time.Second) {
-			return fmt.Errorf("failed to publish to topic %s: timeout", topic)
-		}
-		if token2.Error() != nil {
-			return token2.Error()
-		}
-	}
+}
 
+func (c *PepeunitMQTTClient) reopen(session *mqttSession) {
+	backoff := time.Second
+	for session.life.Err() == nil {
+		timer := time.NewTimer(backoff)
+		select {
+		case <-session.life.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		var err error
+		if c.recover != nil {
+			err = c.recover(session.life)
+		} else {
+			c.operation.Lock()
+			if session.life.Err() == nil && !session.ready.Load() {
+				err = c.open(session.life, session)
+			}
+			c.operation.Unlock()
+		}
+		if err == nil {
+			return
+		}
+		if c.onError != nil {
+			c.onError(err)
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (c *PepeunitMQTTClient) SetSubscriptions(ctx context.Context, desired map[string]byte) error {
+	if err := validateSubscriptions(desired); err != nil {
+		return err
+	}
+	c.operation.Lock()
+	defer c.operation.Unlock()
+	session := c.current()
+	if session == nil || !session.ready.Load() {
+		return errors.New("MQTT session is unavailable")
+	}
+	added := make(map[string]byte)
+	removed := make([]string, 0)
+	for topic, qos := range desired {
+		if old, existed := session.subs[topic]; !existed || old != qos {
+			added[topic] = qos
+		}
+	}
+	for topic := range session.subs {
+		if _, keep := desired[topic]; !keep {
+			removed = append(removed, topic)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, mqttDeadline)
+	defer cancel()
+	if err := subscribeMQTT(ctx, session.client, added); err != nil {
+		c.resetSubscriptions(session)
+		return err
+	}
+	if len(removed) > 0 {
+		if err := waitMQTT(ctx, session.client.Unsubscribe(removed...)); err != nil {
+			c.resetSubscriptions(session)
+			return fmt.Errorf("unsubscribe obsolete MQTT inputs: %w", err)
+		}
+	}
+	session.subs = cloneMap(desired)
 	return nil
 }
 
-// SetInputHandler sets the handler for incoming messages
+// Restart the clean session with its last committed subscription set after partial failure.
+func (c *PepeunitMQTTClient) resetSubscriptions(session *mqttSession) {
+	session.ready.Store(false)
+	session.client.Disconnect(0)
+	select {
+	case session.lost <- struct{}{}:
+	default:
+	}
+}
+
+func (c *PepeunitMQTTClient) current() *mqttSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session
+}
+
+func (c *PepeunitMQTTClient) PublishMessage(ctx context.Context, topic string, payload []byte, qos byte) error {
+	if _, err := topicUUID(topic); err != nil || qos > 1 {
+		return errors.New("invalid MQTT destination or QoS")
+	}
+	session := c.current()
+	if session == nil || !session.ready.Load() || !session.client.IsConnectionOpen() {
+		return errors.New("MQTT session is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, mqttDeadline)
+	defer cancel()
+	return waitMQTT(ctx, session.client.Publish(topic, qos, false, payload))
+}
+
+func (c *PepeunitMQTTClient) Disconnect(_ context.Context) error {
+	c.operation.Lock()
+	defer c.operation.Unlock()
+	c.mu.Lock()
+	session := c.session
+	c.session = nil
+	c.mu.Unlock()
+	c.closeSession(session)
+	return nil
+}
+
+func (c *PepeunitMQTTClient) closeSession(session *mqttSession) {
+	if session != nil {
+		session.stop()
+		session.ready.Store(false)
+		session.client.Disconnect(250)
+	}
+}
+
 func (c *PepeunitMQTTClient) SetInputHandler(handler MQTTInputHandler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.handler = handler
 }
 
-// messageHandler handles incoming MQTT messages
-func (c *PepeunitMQTTClient) messageHandler(client mqtt.Client, msg mqtt.Message) {
-	defer func() {
-		if r := recover(); r != nil {
-			c.Logger.Error(fmt.Sprintf("Error processing MQTT message: %v", r))
-		}
-	}()
-	if c.handler != nil {
-		mqttMsg := MQTTMessage{
-			Topic:   msg.Topic(),
-			Payload: msg.Payload(),
-		}
-		c.handler(mqttMsg)
+func (c *PepeunitMQTTClient) deliver(session *mqttSession, msg mqtt.Message) {
+	c.mu.RLock()
+	handler := c.handler
+	active := c.session == session && session.ready.Load()
+	c.mu.RUnlock()
+	if handler != nil && active {
+		handler(MQTTMessage{Topic: msg.Topic(), Payload: append([]byte(nil), msg.Payload()...), QoS: msg.Qos()})
 	}
 }
 
-// IsConnected returns whether the client is connected
 func (c *PepeunitMQTTClient) IsConnected() bool {
-	return c.connected && c.client != nil && c.client.IsConnected()
-}
-
-// GetClient returns the underlying MQTT client
-func (c *PepeunitMQTTClient) GetClient() mqtt.Client {
-	return c.client
-}
-
-func (c *PepeunitMQTTClient) forceReconnect() error {
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
-
-	if c.client != nil {
-		c.client.Disconnect(250)
-	}
-	c.connected = false
-	return c.connectLocked()
-}
-
-func (c *PepeunitMQTTClient) resubscribeAll() {
-	c.subscriptionsMu.RLock()
-	if len(c.subscriptions) == 0 {
-		c.subscriptionsMu.RUnlock()
-		return
-	}
-	topics := make([]string, 0, len(c.subscriptions))
-	for topic := range c.subscriptions {
-		topics = append(topics, topic)
-	}
-	c.subscriptionsMu.RUnlock()
-
-	if c.client == nil || !c.client.IsConnected() {
-		return
-	}
-
-	for _, topic := range topics {
-		token := c.client.Subscribe(topic, 1, c.messageHandler)
-		if !token.WaitTimeout(5 * time.Second) {
-			c.Logger.Error(fmt.Sprintf("Timeout resubscribing to topic %s", topic))
-			continue
-		}
-		if token.Error() != nil {
-			c.Logger.Error(fmt.Sprintf("Failed to resubscribe to topic %s: %v", topic, token.Error()))
-		}
-	}
-}
-
-// generateUniqueClientID generates a unique client ID like Python's uuid.uuid4()
-func (c *PepeunitMQTTClient) generateUniqueClientID() string {
-	bytes := make([]byte, 16)
-	rand.Read(bytes)
-
-	// Format like UUID4: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
-	uuid := fmt.Sprintf("%x-%x-%x-%x-%x",
-		bytes[0:4], bytes[4:6], bytes[6:8], bytes[8:10], bytes[10:16])
-
-	return uuid
+	session := c.current()
+	return session != nil && session.ready.Load() && session.client.IsConnectionOpen()
 }

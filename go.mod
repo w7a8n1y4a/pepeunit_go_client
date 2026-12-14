@@ -5,6 +5,7 @@ go 1.21
 require (
 	github.com/eclipse/paho.mqtt.golang v1.4.3
 	github.com/shirou/gopsutil/v3 v3.23.12
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

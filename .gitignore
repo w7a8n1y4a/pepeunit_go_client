@@ -3,8 +3,8 @@ idea
 .vscode/
 .nvim/
 
-schema.json
-env.json
-log.json
+.env
+io_topics.yml
+log.ndjson
 
 example

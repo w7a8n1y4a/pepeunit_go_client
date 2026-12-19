@@ -233,9 +233,21 @@ func TestMQTTQoSHotSubscriptionsAndReconnectWithFreshMap(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
+	for client.mqttClient.(*PepeunitMQTTClient).IsConnected() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("MQTT loss not observed")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	client.GetLogger().Info("queued while offline")
 	second, subscribe := packetOf[*packets.SubscribePacket](t, ctx, broker)
 	if got := subscriptionsFrom(subscribe); second == first || len(got) != 2 || got[newestTestInput] != 1 || got[testMapUpdate] != 1 {
 		t.Fatalf("reconnect used stale or incorrect subscriptions: %v", got)
+	}
+	_, replay := packetOf[*packets.PublishPacket](t, ctx, broker)
+	if replay.TopicName != testLog || !strings.Contains(string(replay.Payload), "app: queued while offline") {
+		t.Fatalf("offline log not replayed: %s", replay.Payload)
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()

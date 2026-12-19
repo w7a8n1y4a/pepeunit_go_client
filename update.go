@@ -366,6 +366,9 @@ func (c *PepeunitClient) reset(ctx context.Context) error {
 	}
 	c.resetRequested = true
 	c.mu.Unlock()
+	if c.config.Restart != nil || c.config.RestartMode != RestartModeNoRestart {
+		c.logger.record(LogLevelCritical, "process", "restarting", true, true)
+	}
 	var err error
 	if c.config.Restart != nil {
 		err = c.config.Restart(ctx)

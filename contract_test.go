@@ -323,6 +323,27 @@ func TestHotEnvironmentAndTopicsPreserveActiveConfigurationOnFailure(t *testing.
 		!bytes.Contains(mqtt.lastPublication.Payload, []byte(`"pu_tag_version":"v1.6.0"`)) {
 		t.Fatalf("invalid state publication: %+v", mqtt.lastPublication)
 	}
+	var state struct {
+		Time struct {
+			Uptime          *uint64 `json:"uptime"`
+			CurrentDatetime uint64  `json:"current_datetime"`
+		} `json:"time"`
+		CPU struct {
+			Cores     uint64  `json:"cores"`
+			Frequency *uint64 `json:"frequency"`
+		} `json:"cpu"`
+		Memory map[string]uint64 `json:"memory"`
+	}
+	if err := json.Unmarshal(mqtt.lastPublication.Payload, &state); err != nil {
+		t.Fatalf("state telemetry is not V1 JSON: %v", err)
+	}
+	if state.Time.Uptime == nil || state.Time.CurrentDatetime == 0 || state.CPU.Cores == 0 ||
+		(state.CPU.Frequency != nil && *state.CPU.Frequency == 0) {
+		t.Fatalf("invalid time or processor telemetry: %s", mqtt.lastPublication.Payload)
+	}
+	if size, ok := state.Memory["flash_size"]; ok && (size == 0 || state.Memory["flash_free"] > size) {
+		t.Fatalf("invalid filesystem telemetry: %v", state.Memory)
+	}
 }
 
 func TestUpdateStagesValidArchiveAndPreservesWorkingFiles(t *testing.T) {

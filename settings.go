@@ -43,7 +43,7 @@ type Settings struct {
 func defaultSettings(path string) *Settings {
 	return &Settings{EnvFilePath: path, PU_HTTP_TYPE: "https", PU_MQTT_PORT: 1883,
 		PU_MQTT_PING_INTERVAL: 20, PU_MQTT_KEEPALIVE: 60, PU_STATE_SEND_INTERVAL: 60,
-		PU_MIN_LOG_LEVEL: "Debug", PU_MAX_LOG_LENGTH: 64}
+		PU_MIN_LOG_LEVEL: "Info", PU_MAX_LOG_LENGTH: 64}
 }
 
 // LoadSettings reads the dotenv format produced by the Pepeunit V1 API.

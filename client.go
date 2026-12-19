@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/shirou/gopsutil/v3/mem"
 )
 
 const maxMQTTPayload = 1024 * 1024
@@ -38,6 +35,11 @@ type runtimeConfig struct {
 	topics   IOTopics
 }
 
+type queuedControl struct {
+	command UpdateCommand
+	session *mqttSession
+}
+
 type PepeunitClient struct {
 	config     PepeunitClientConfig
 	active     atomic.Pointer[runtimeConfig]
@@ -49,7 +51,7 @@ type PepeunitClient struct {
 	startedAt  time.Time
 
 	mu                 sync.RWMutex
-	controls           chan UpdateCommand
+	controls           chan queuedControl
 	cancelControls     context.CancelFunc
 	controlsContext    context.Context
 	outputHandler      func(*PepeunitClient)
@@ -107,10 +109,8 @@ func NewPepeunitClient(config PepeunitClientConfig) (*PepeunitClient, error) {
 	c := &PepeunitClient{config: config, startedAt: time.Now()}
 	c.active.Store(&runtimeConfig{settings, topics})
 	c.logger = newLogger(config.LogFilePath, config.FFConsoleLogEnable, c.currentSettings)
-	c.logger.publish = func(entry LogEntry) {
-		if _, present := c.active.Load().topics.Output["log"]; present && c.mqttClient != nil {
-			_ = c.PublishToTopics(context.Background(), "log", []LogEntry{entry})
-		}
+	c.logger.publish = func(ctx context.Context, entries []LogEntry) error {
+		return c.PublishToTopics(ctx, "log", entries)
 	}
 	if config.EnableREST {
 		c.restClient = config.RESTClient
@@ -122,7 +122,14 @@ func NewPepeunitClient(config PepeunitClientConfig) (*PepeunitClient, error) {
 		c.mqttClient = config.MQTTClient
 		if c.mqttClient == nil {
 			builtin := NewPepeunitMQTTClient(config.MQTTOptions)
-			builtin.recover, builtin.onError = c.recoverConnection, c.reportError
+			builtin.recover = c.recoverConnection
+			builtin.onLost = func(err error) {
+				c.reportError("mqtt", "connection lost; retrying", err, false)
+			}
+			builtin.onError = func(err error) {
+				c.logger.record(LogLevelDebug, "mqtt", "reconnect attempt failed", true, false)
+				c.notifyError(err)
+			}
 			c.mqttClient = builtin
 		}
 		c.mqttClient.SetInputHandler(c.handleInput)
@@ -170,7 +177,7 @@ func (c *PepeunitClient) Connect(ctx context.Context) error {
 		}
 	}
 	runContext, cancel := context.WithCancel(context.Background())
-	controls := make(chan UpdateCommand, 32)
+	controls := make(chan queuedControl, 32)
 	c.mu.Lock()
 	c.controls = controls
 	c.mu.Unlock()
@@ -191,6 +198,8 @@ func (c *PepeunitClient) Connect(ctx context.Context) error {
 	c.cancelControls = cancel
 	c.controlsContext = runContext
 	go c.runControls(runContext, controls)
+	c.logger.record(LogLevelInfo, "mqtt", "connected", true, false)
+	go c.logger.flush(runContext)
 	return nil
 }
 
@@ -269,27 +278,32 @@ func (c *PepeunitClient) recoverConnection(ctx context.Context) error {
 		return errors.Join(refreshErr, err)
 	}
 	c.lastState.Store(0)
+	c.logger.record(LogLevelInfo, "mqtt", "connection restored", true, false)
+	go c.logger.flush(c.controlsContext)
 	if refreshErr != nil {
-		go c.refreshTopicsWithRetry(c.controlsContext)
+		go func(ctx context.Context) {
+			if err := c.refreshTopicsWithRetry(ctx); err != nil && ctx.Err() == nil {
+				c.reportError("rest", "topic refresh failed", err, true)
+			}
+		}(c.controlsContext)
 	}
 	return nil
 }
 
-func (c *PepeunitClient) refreshTopicsWithRetry(ctx context.Context) {
+func (c *PepeunitClient) refreshTopicsWithRetry(ctx context.Context) error {
 	for attempt := 0; ; attempt++ {
 		err := c.RefreshIOTopics(ctx)
 		if err == nil || ctx.Err() != nil {
-			return
+			return err
 		}
 		if attempt == 3 {
-			c.reportError(err)
-			return
+			return err
 		}
 		wait := time.NewTimer(time.Duration(1<<attempt) * time.Second)
 		select {
 		case <-ctx.Done():
 			wait.Stop()
-			return
+			return ctx.Err()
 		case <-wait.C:
 		}
 	}
@@ -414,19 +428,27 @@ var commandInputs = map[string]string{
 }
 
 func (c *PepeunitClient) handleInput(message MQTTMessage) {
+	var session *mqttSession
+	if builtin, ok := c.mqttClient.(*PepeunitMQTTClient); ok {
+		session = builtin.current()
+		if session == nil || !session.ready.Load() {
+			return
+		}
+	}
 	name, found := c.active.Load().topics.InputName(message.Topic)
 	if !found {
 		return
 	}
 	message.Name = name
+	c.logger.record(LogLevelDebug, "mqtt", fmt.Sprintf("input %s (%d bytes)", name, len(message.Payload)), true, true)
 	if command, reserved := commandInputs[name]; reserved {
 		if len(message.Payload) > 16*1024 {
-			c.reportError(fmt.Errorf("command payload too large for %s", name))
+			c.reportError("mqtt", "command payload too large for "+name, fmt.Errorf("command payload too large for %s", name), true)
 			return
 		}
 		var input UpdateCommand
 		if err := json.Unmarshal(message.Payload, &input); err != nil || input.Command != command {
-			c.reportError(fmt.Errorf("invalid command payload for %s", name))
+			c.reportError("mqtt", "invalid command payload for "+name, fmt.Errorf("invalid command payload for %s", name), true)
 			return
 		}
 		c.mu.RLock()
@@ -436,9 +458,9 @@ func (c *PepeunitClient) handleInput(message MQTTMessage) {
 			return
 		}
 		select {
-		case controls <- input:
+		case controls <- queuedControl{command: input, session: session}:
 		default:
-			c.reportError(errors.New("Unit command queue is full"))
+			c.reportError("mqtt", "Unit command queue is full", errors.New("Unit command queue is full"), true)
 		}
 		return
 	}
@@ -450,15 +472,21 @@ func (c *PepeunitClient) handleInput(message MQTTMessage) {
 	}
 }
 
-func (c *PepeunitClient) runControls(ctx context.Context, controls <-chan UpdateCommand) {
+func (c *PepeunitClient) runControls(ctx context.Context, controls <-chan queuedControl) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case input := <-controls:
+		case queued := <-controls:
 			if ctx.Err() != nil {
 				return
 			}
+			if builtin, ok := c.mqttClient.(*PepeunitMQTTClient); ok &&
+				(queued.session == nil || queued.session != builtin.current() || !queued.session.ready.Load()) {
+				continue
+			}
+			input := queued.command
+			c.logger.record(LogLevelInfo, "mqtt", input.Command+" started", true, true)
 			var err error
 			switch input.Command {
 			case "Update":
@@ -466,14 +494,16 @@ func (c *PepeunitClient) runControls(ctx context.Context, controls <-chan Update
 			case "EnvUpdate":
 				err = c.RefreshEnvironment(ctx)
 			case "IOTopicsUpdate":
-				c.refreshTopicsWithRetry(ctx)
+				err = c.refreshTopicsWithRetry(ctx)
 			case "LogSync":
 				err = c.syncLogs(ctx)
 			case "Reset":
 				err = c.reset(ctx)
 			}
 			if err != nil {
-				c.reportError(err)
+				c.reportError("mqtt", input.Command+" failed", err, true)
+			} else {
+				c.logger.record(LogLevelInfo, "mqtt", input.Command+" completed", true, true)
 			}
 		}
 	}
@@ -494,20 +524,8 @@ func (c *PepeunitClient) syncLogs(ctx context.Context) error {
 	return nil
 }
 
-func (c *PepeunitClient) GetSystemState() map[string]any {
-	state := map[string]any{
-		"pu_tag_version": c.currentSettings().PU_TAG_VERSION,
-		"time":           map[string]any{"uptime": time.Since(c.startedAt).Milliseconds(), "current_datetime": time.Now().UnixMilli()},
-		"cpu":            map[string]any{"cores": runtime.NumCPU()},
-	}
-	if memory, err := mem.VirtualMemory(); err == nil {
-		state["memory"] = map[string]any{"ram_free": memory.Available, "ram_size": memory.Total}
-	}
-	return state
-}
-
 func (c *PepeunitClient) PublishState(ctx context.Context) error {
-	return c.PublishToTopics(ctx, "state", c.GetSystemState())
+	return c.PublishToTopics(ctx, "state", c.systemState(ctx))
 }
 
 func (c *PepeunitClient) RunMainCycle(ctx context.Context, outputHandler func(*PepeunitClient)) {
@@ -536,7 +554,7 @@ func (c *PepeunitClient) RunMainCycle(ctx context.Context, outputHandler func(*P
 				if time.Since(last) >= time.Duration(c.currentSettings().PU_STATE_SEND_INTERVAL)*time.Second {
 					c.lastState.Store(time.Now().UnixNano())
 					if err := c.PublishState(ctx); err != nil {
-						c.reportError(err)
+						c.reportError("mqtt", "state publication failed", err, false)
 					}
 				}
 			}
@@ -598,8 +616,12 @@ func (c *PepeunitClient) SetErrorHandler(handler func(error)) {
 	c.errorHandler = handler
 }
 
-func (c *PepeunitClient) reportError(err error) {
-	c.logger.Error(err.Error(), true)
+func (c *PepeunitClient) reportError(component, message string, err error, flush bool) {
+	c.logger.record(LogLevelError, component, message, true, flush)
+	c.notifyError(err)
+}
+
+func (c *PepeunitClient) notifyError(err error) {
 	c.mu.RLock()
 	handler := c.errorHandler
 	c.mu.RUnlock()

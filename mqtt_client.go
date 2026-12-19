@@ -34,6 +34,7 @@ type PepeunitMQTTClient struct {
 	session   *mqttSession
 	handler   MQTTInputHandler
 	recover   func(context.Context) error
+	onLost    func(error)
 	onError   func(error)
 }
 
@@ -105,8 +106,8 @@ func (c *PepeunitMQTTClient) newSession(settings *Settings, subscriptions map[st
 			case session.lost <- struct{}{}:
 			default:
 			}
-			if session.life.Err() == nil && c.onError != nil {
-				c.onError(fmt.Errorf("MQTT connection lost: %w", err))
+			if session.life.Err() == nil && c.current() == session && c.onLost != nil {
+				c.onLost(fmt.Errorf("MQTT connection lost: %w", err))
 			}
 		})
 	if c.options.TLSConfig != nil || (!c.options.DisableTLS && settings.PU_MQTT_PORT == 8883) {

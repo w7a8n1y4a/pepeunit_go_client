@@ -3,10 +3,12 @@ package pepeunit
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,13 +25,16 @@ type Logger struct {
 	path    string
 	console bool
 	current func() *Settings
-	publish func(LogEntry)
+	started time.Time
+	publish func(context.Context, []LogEntry) error
 	mu      sync.Mutex
+	sending bool
 	entries []LogEntry
+	pending []*LogEntry
 }
 
 func newLogger(path string, console bool, current func() *Settings) *Logger {
-	l := &Logger{path: path, console: console, current: current}
+	l := &Logger{path: path, console: console, current: current, started: time.Now()}
 	file, err := os.Open(path)
 	if err != nil {
 		return l
@@ -64,29 +69,79 @@ func limitLogText(text string) string {
 }
 
 func (l *Logger) log(level LogLevel, message string, fileOnly []bool) {
+	l.record(level, "app", message, len(fileOnly) == 0 || !fileOnly[0], true)
+}
+
+func (l *Logger) record(level LogLevel, component, message string, publish, flush bool) {
 	settings := l.current()
 	if logLevels[level] < logLevels[LogLevel(settings.PU_MIN_LOG_LEVEL)] {
 		return
 	}
-	entry := LogEntry{Timestamp: time.Now().UTC().Format(time.RFC3339), Level: string(level), Message: limitLogText(message)}
+	entry := LogEntry{Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Level: string(level), Message: limitLogText(component + ": " + message)}
 	if l.console {
-		_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", entry.Timestamp, entry.Level, entry.Message)
+		line := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(entry.Message)
+		_, _ = fmt.Fprintf(os.Stderr, "%d ms %s %s\n", time.Since(l.started).Milliseconds(), strings.ToUpper(entry.Level), line)
 	}
 	l.mu.Lock()
 	l.entries = append(l.entries, entry)
-	l.prune(l.current().PU_MAX_LOG_LENGTH)
+	maximum := l.current().PU_MAX_LOG_LENGTH
+	if publish && l.publish != nil && maximum > 0 {
+		l.pending = append(l.pending, &entry)
+	}
+	l.prune(maximum)
 	l.persist()
 	l.mu.Unlock()
-	if l.publish != nil && (len(fileOnly) == 0 || !fileOnly[0]) {
-		l.publish(entry)
+	if publish && flush && l.publish != nil {
+		if maximum == 0 {
+			_ = l.publish(context.Background(), []LogEntry{entry})
+		} else {
+			l.flush(context.Background())
+		}
+	}
+}
+
+func (l *Logger) flush(ctx context.Context) {
+	l.mu.Lock()
+	if l.publish == nil || l.sending {
+		l.mu.Unlock()
+		return
+	}
+	l.sending = true
+	for {
+		count := min(len(l.pending), 32)
+		if count == 0 || ctx.Err() != nil {
+			l.sending = false
+			l.mu.Unlock()
+			return
+		}
+		batch := make([]LogEntry, count)
+		for index, entry := range l.pending[:count] {
+			batch[index] = *entry
+		}
+		last := l.pending[count-1]
+		l.mu.Unlock()
+		err := l.publish(ctx, batch)
+		l.mu.Lock()
+		if err != nil {
+			l.sending = false
+			l.mu.Unlock()
+			return
+		}
+		if index := slices.Index(l.pending, last); index >= 0 {
+			l.pending = slices.Delete(l.pending, 0, index+1)
+		}
 	}
 }
 
 func (l *Logger) prune(maximum int) {
 	if maximum <= 0 {
 		l.entries = nil
+		l.pending = nil
 	} else if cut := len(l.entries) - maximum; cut > 0 {
 		l.entries = append([]LogEntry(nil), l.entries[cut:]...)
+	}
+	if cut := len(l.pending) - maximum; maximum > 0 && cut > 0 {
+		l.pending = slices.Delete(l.pending, 0, cut)
 	}
 }
 
@@ -153,5 +208,6 @@ func (l *Logger) ResetLog() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.entries = nil
+	l.pending = nil
 	l.persist()
 }
